@@ -33,11 +33,12 @@ export const sessions = {
 
 export function loadConfig(defaultConfig) {
   const stored = JSON.parse(localStorage.getItem(configKey) ?? "{}");
-  return { ...defaultConfig, ...stored };
+  return { ...defaultConfig, ...stored, rememberKey: false, apiKey: "" };
 }
 
 export function saveConfig(config) {
   const copy = { ...config };
-  if (!copy.rememberKey) delete copy.apiKey;
+  delete copy.apiKey;
+  copy.rememberKey = false;
   localStorage.setItem(configKey, JSON.stringify(copy));
 }
