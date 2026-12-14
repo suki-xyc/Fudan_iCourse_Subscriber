@@ -317,8 +317,9 @@ def run():
     client = ICourseClient(vpn)
     email_items: list = []
 
-    # Discover new semesters every run; only fetch catalogs not yet stored.
-    _crawl_semester_catalog(client, db, reporter)
+    # Limit the default scope to explicitly subscribed courses.
+    if config.CRAWL_TERM:
+        _crawl_semester_catalog(client, db, reporter)
 
     if not config.COURSE_IDS:
         # Crawl-only mode: nothing to process, just persist + exit.
