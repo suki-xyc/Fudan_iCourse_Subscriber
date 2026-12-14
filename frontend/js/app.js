@@ -90,54 +90,100 @@ const _DETAIL_VIEW_LABEL = {
   ppt: "PPT 识别",
 };
 
-/* ── Sharded loading helpers ── */
-async function _loadShard(owner, repo, entry, password, token) {
-  var encBytes = await ICS.github.fetchBlobBytes(owner, repo, entry.sha, token);
-  var gzipped = await ICS.crypto.decrypt(
-    encBytes, password, ICS.crypto.NEW_ITERATIONS,
-  );
-  if (!ICS.crypto.isGzip(gzipped)) {
-    throw new Error(
-      "Shard '" + entry.name + "' decrypted to non-gzip bytes — wrong key?"
-    );
-  }
-  var dbBytes = await _gunzip(gzipped);
-  return { bytes: dbBytes, downloaded: true };
+/* Public notes are encrypted. Never send DB_KEY or GitHub credentials to raw. */
+async function _boundedRead(promise, ms, message) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
-async function _fetchAndDecryptIndex(owner, repo, indexSha, password, token) {
-  var indexEnc = await ICS.github.fetchBlobBytes(owner, repo, indexSha, token);
-  var indexBytes = await ICS.crypto.decrypt(
-    indexEnc, password, ICS.crypto.NEW_ITERATIONS,
-  );
-  if (!ICS.crypto.isJsonObj(indexBytes)) {
-    throw new Error("Shard index decrypted to non-JSON bytes — wrong key?");
-  }
-  return JSON.parse(new TextDecoder().decode(indexBytes));
+class _RawReadError extends Error {}
+async function _rawNote(base, path, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    const response = await fetch(base + path, {
+      signal: controller.signal, credentials: "omit", cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+    if (!response.ok) throw new Error();
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length < 32 || new TextDecoder().decode(bytes.slice(0, 8)) !== "Salted__") {
+      throw new Error();
+    }
+    return bytes;
+  } catch {
+    throw new _RawReadError("无法直接读取加密文件。");
+  } finally { clearTimeout(timer); }
 }
 
-async function _loadFromShardManifest(manifest, owner, repo, password, token, progress) {
-  const index = await _fetchAndDecryptIndex(owner, repo, manifest.index.sha, password, token);
-  await ICS.db.initEmpty();
-  var total = (index.shards || []).length;
-  var downloaded = 0;
-  for (var i = 0; i < total; i++) {
-    var shardMeta = index.shards[i];
-    var entry = manifest.shards.find(function (s) { return s.name === shardMeta.name; });
-    if (!entry) {
-      console.warn("Shard listed in index but missing from tree:", shardMeta.name);
-      continue;
-    }
-    var result = await _loadShard(owner, repo, entry, password, token);
-    if (result.downloaded) {
-      downloaded++;
-      if (progress) progress(downloaded, total, shardMeta.name);
-    }
-    await ICS.db.attachShard(result.bytes);
+function _unlockMessage(error) {
+  if (error?.name === "OperationError" || !error?.message) {
+    return "解密失败。请核对首次生成笔记时使用的 DB_KEY，检查大小写、首尾空格。请勿输入 UIS 密码或修改 GitHub 密钥。";
   }
-  if (progress && downloaded === 0) progress(0, total, "");
+  if (/403|429|rate limit/i.test(error.message)) {
+    return "GitHub 暂时限制了访问，请稍后再试或切换网络。无需更改 DB_KEY。";
+  }
+  if (/Failed to fetch|NetworkError|Load failed/i.test(error.message)) {
+    return "无法连接到 GitHub，请检查网络后重试。";
+  }
+  return error.message;
+}
 
-
+async function _readNoteSet(owner, repo, branch, creds, progress) {
+  const token = creds.token;
+  const password = await ICS.crypto.buildPasswordV2(creds);
+  const timeout = "连接 GitHub 超时，请检查网络后重新解锁。";
+  async function readShards(base, manifest) {
+    progress("正在读取笔记索引…");
+    const enc = base
+      ? await _rawNote(base, "icourse-index.enc", 10000)
+      : await _boundedRead(ICS.github.fetchBlobBytes(owner, repo, manifest.index.sha, token), 20000, timeout);
+    progress("正在验证笔记密钥…");
+    const plain = await ICS.crypto.decrypt(enc, password, ICS.crypto.NEW_ITERATIONS);
+    if (!ICS.crypto.isJsonObj(plain)) throw new Error("解密结果无效，请检查生成笔记时的 DB_KEY。");
+    const index = JSON.parse(new TextDecoder().decode(plain));
+    if (!Array.isArray(index.shards) || !index.shards.length) throw new Error("笔记索引为空，请检查数据分支。");
+    progress("正在初始化笔记数据库…");
+    await _boundedRead(ICS.db.initEmpty(), 25000, "数据库组件加载超时，请刷新网页后重试。");
+    for (const [i, meta] of index.shards.entries()) {
+      if (!/^[a-zA-Z0-9_-]+\.db\.gz\.enc$/.test(meta.name)) throw new Error("笔记分片名称无效。");
+      progress("正在读取笔记文件 " + (i + 1) + " / " + index.shards.length + "…");
+      let bytes;
+      if (base) {
+        bytes = await _rawNote(base, "shards/" + meta.name, 45000);
+      } else {
+        const entry = manifest.shards.find(s => s.name === meta.name);
+        if (!entry) throw new Error("笔记文件缺失，请稍后重试。");
+        bytes = await _boundedRead(ICS.github.fetchBlobBytes(owner, repo, entry.sha, token), 60000, timeout);
+      }
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+      if (hex !== meta.sha256) {
+        if (base) throw new _RawReadError("笔记文件正在更新。");
+        throw new Error("笔记文件校验失败，请稍后重新解锁。");
+      }
+      const zipped = await ICS.crypto.decrypt(bytes, password, ICS.crypto.NEW_ITERATIONS);
+      if (!ICS.crypto.isGzip(zipped)) throw new Error("笔记文件格式错误。");
+      await ICS.db.attachShard(await _gunzip(zipped));
+    }
+  }
+  if (!token && branch === "data" && /^[\w-]+$/.test(owner) && /^[\w.-]+$/.test(repo) && !/^\.+$/.test(repo)) {
+    try {
+      await readShards("https://raw.githubusercontent.com/" + owner + "/" + repo + "/data/data/");
+      return null;
+    } catch (err) {
+      if (!(err instanceof _RawReadError)) throw err;
+    }
+  }
+  progress("正在通过 GitHub API 读取笔记…");
+  const manifest = await _boundedRead(ICS.github.fetchShardManifest(owner, repo, branch, token), 20000, timeout);
+  if (manifest.format === "sharded") await readShards(null, manifest);
+  else await _boundedRead(_loadFromLegacyBlob(manifest, owner, repo, creds, token), 60000, timeout);
+  return manifest.commitSha;
 }
 
 async function _loadFromLegacyBlob(manifest, owner, repo, secrets, token) {
@@ -229,44 +275,27 @@ document.addEventListener("alpine:init", () => {
 
     openAgent() { this.navigate("agent"); },
 
-    async _loadDB(creds) {
-      this.view = "loading"; this.error = null;
+    async _loadDB(creds, unlocking = false) {
+      this.view = "loading";
+      this.error = null;
+      this.loadingMsg = "正在连接笔记仓库…";
       try {
-        this.loadingMsg = "Connecting to GitHub API...";
-        var manifest = await ICS.github.fetchShardManifest(
-          this.repoOwner, this.repoName, this.dataBranch, creds.token,
+        this.commitSha = await _readNoteSet(
+          this.repoOwner, this.repoName, this.dataBranch, creds,
+          message => { this.loadingMsg = message; },
         );
-        this.commitSha = manifest.commitSha;
-
-        if (manifest.format === "sharded") {
-          this.loadingMsg = "Deriving decryption key...";
-          var pw = await ICS.crypto.buildPasswordV2(creds);
-
-          this.loadingMsg = "Loading index...";
-          var self = this;
-          await _loadFromShardManifest(
-            manifest, this.repoOwner, this.repoName, pw, creds.token,
-            function (i, n, name) {
-              if (i === 0) {
-                self.loadingMsg = "All " + n + " shards unchanged — instant load.";
-              } else {
-                self.loadingMsg = "Downloading shard " + i + "/" + n
-                  + " (" + name + ")...";
-              }
-            },
-          );
-        } else {
-          this.loadingMsg = "Downloading + decrypting legacy database...";
-          await _loadFromLegacyBlob(
-            manifest, this.repoOwner, this.repoName, creds, creds.token,
-          );
-        }
-
         this.courses = this._sortCoursesByStar(ICS.db.getCourses());
         this.view = "courses";
+        return true;
       } catch (e) {
-        this.error = e.message;
-        this.view = "error";
+        if (unlocking) {
+          this.setupError = _unlockMessage(e);
+          this.view = "setup";
+        } else {
+          this.error = _unlockMessage(e);
+          this.view = "error";
+        }
+        return false;
       }
     },
 
@@ -617,48 +646,25 @@ document.addEventListener("alpine:init", () => {
 
     async refresh() {
       const c = _loadCreds();
-      if (c) { await this._loadDB(c); this._toast("Refreshed", "success"); }
+      if (c && await this._loadDB(c)) this._toast("已刷新", "success");
     },
 
     async testAndSave() {
+      if (this.setupTesting) return;
       if (this.setup.uispsw.length < 24) {
         this.setupError = "请输入至少 24 位的独立笔记密钥 DB_KEY。请勿使用学校密码。";
         return;
       }
-      this.setupTesting = true; this.setupError = "";
+      this.setupTesting = true;
+      this.setupError = "";
       try {
-        var manifest = await ICS.github.fetchShardManifest(
-          this.repoOwner, this.repoName, this.dataBranch, this.setup.token,
-        );
-        if (manifest.format === "sharded") {
-          // Probe the index decryption to validate creds before we save.
-          var pw = await ICS.crypto.buildPasswordV2(this.setup);
-          var indexEnc = await ICS.github.fetchBlobBytes(
-            this.repoOwner, this.repoName, manifest.index.sha, this.setup.token,
-          );
-          var indexPt = await ICS.crypto.decrypt(
-            indexEnc, pw, ICS.crypto.NEW_ITERATIONS,
-          );
-          if (!ICS.crypto.isJsonObj(indexPt)) {
-            throw new Error("凭据验证失败：索引解密结果不像 JSON。");
-          }
-        } else {
-          var encBytes = await ICS.github.fetchBlobBytes(
-            this.repoOwner, this.repoName, manifest.legacy.sha, this.setup.token,
-          );
-          var legacyValidator = manifest.legacy.compressed
-            ? ICS.crypto.isGzip
-            : ICS.crypto.isSqlite;
-          await ICS.crypto.decryptWithFallback(
-            encBytes, this.setup, legacyValidator,
-          );
-        }
-        _saveCreds({ ...this.setup });
-        _saveSettings({ owner: this.repoOwner, repo: this.repoName, branch: this.dataBranch });
-        this.commitSha = manifest.commitSha;
-        await this._loadDB({ ...this.setup });
-      } catch (e) { this.setupError = e.message; }
-      finally { this.setupTesting = false; }
+        const creds = { ...this.setup };
+        if (!await this._loadDB(creds, true)) return;
+        _saveCreds(creds);
+        try {
+          _saveSettings({ owner: this.repoOwner, repo: this.repoName, branch: this.dataBranch });
+        } catch { /* Browser storage can be disabled. */ }
+      } finally { this.setupTesting = false; }
     },
 
     openSettings() {
@@ -986,3 +992,4 @@ document.addEventListener("alpine:init", () => {
     relTime(s) { return _relativeTime(s); },
   }));
 });
+
