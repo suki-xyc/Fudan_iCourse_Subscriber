@@ -1,3 +1,31 @@
+# 个人部署版 · 首次配置
+
+[打开笔记](https://suki-xyc.github.io/Fudan_iCourse_Subscriber/) · [添加仓库密钥](https://github.com/suki-xyc/Fudan_iCourse_Subscriber/settings/secrets/actions) · [运行 iCourse Check](https://github.com/suki-xyc/Fudan_iCourse_Subscriber/actions/workflows/check.yml)
+
+此分支已更改密钥和缓存方式。下方原项目说明中与本节冲突的部分以本节为准。**笔记页面只输入 DB_KEY，切勿输入 UIS 密码或动态口令密钥。**
+
+1. 在 GitHub 的 Repository secrets 中逐项添加以下内容。只在本仓库的 GitHub 设置中填值，切勿提交到代码、Issue 或公开日志。
+
+| 名称 | 内容 |
+|---|---|
+| STUID | 复旦学号 |
+| UISPSW | UIS 登录密码，仅用于学校登录 |
+| UIS_TOTP_SECRET | UIS 动态口令绑定时的 Base32 密钥。六位临时验证码无法代替它 |
+| COURSE_IDS | 本人有权访问的课程 ID，多个用英文逗号分隔，不加空格。首次建议只填一门 |
+| DB_KEY | 用密码管理器生成独立的 32 位随机字母数字串，至少 24 位。请单独保管，处理数据后不要直接更改，否则旧笔记无法解锁 |
+| DEEPSEEK_API_KEY、GEMINI_API_KEY 或 DASHSCOPE_API_KEY | 三选一，用于生成摘要。DASHSCOPE_API_KEY 在本项目中对应 ModelScope |
+
+2. 如需邮件推送，另配 SMTP_EMAIL、SMTP_PASSWORD（QQ 邮箱 SMTP 授权码）和 RECEIVER_EMAIL。仅浏览网页可先跳过这三项。默认只处理指定课程，完整课程目录同步需另设 CRAWL_TERM。
+3. 配置完成后打开 iCourse Check，选择 Run workflow 和 main。默认北京时间每天 19:36 调度，可能排队。第一次会处理订阅课的历史回放，可能产生模型费用。完成后到笔记页用 DB_KEY 解锁。浏览通常无需 GitHub 令牌。问答模型需在页面另行配置。
+
+**使用范围和风险**
+
+- 仅在获准使用的范围内处理课程。GitHub 托管任务会同时使用学校密码和动态口令密钥，可能触发异地登录。所选模型服务会接收课程转写和课件文字，问答服务会接收相关上下文。请先确认可以向这些服务提供资料。
+- 仓库、站点和任务日志均公开。data 分支保存加密笔记，维护操作的记录可能包含课程编号等信息。勿在共享电脑上使用。刷新后需要重新输入密钥，问答历史仍可能保存在浏览器中。
+- 不要直接用上游版本覆盖本分支的密钥处理逻辑。更新前请核对各工作流与前端的加密参数。
+
+---
+
 # iCourse Subscriber V2
 
 自动监控复旦大学 iCourse 智慧教学平台的课程更新，对新课次的录播视频进行**语音转文字 + PPT OCR + AI 摘要**，并通过邮件推送到你的邮箱。
