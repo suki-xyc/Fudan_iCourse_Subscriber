@@ -103,10 +103,8 @@ jobs:
 
       - name: Decode database
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          STUID: icourse
+          UISPSW: ${{ secrets.DB_KEY }}
         run: |
           if [ -f data/sharded/icourse-index.enc ]; then
             python scripts/db_shard.py reassemble data/sharded data/icourse.db
@@ -143,10 +141,11 @@ jobs:
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          EXPORT_TYPE: ${{ inputs.export_type }}
           EXPORT_COURSE_ID: ${{ inputs.course_id }}
           EXPORT_SUB_IDS: ${{ inputs.sub_ids }}
         run: |
-          case "${{ inputs.export_type }}" in
+          case "$EXPORT_TYPE" in
             "HTML")
               EXPORT_FLAG=""
               ;;
