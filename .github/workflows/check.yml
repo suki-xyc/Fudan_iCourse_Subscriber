@@ -10,12 +10,33 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: db-reset
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
+      - name: Check configuration without printing values
+        env:
+          KEY: ${{ secrets.DB_KEY }}
+          SID: ${{ secrets.STUID }}
+          PSW: ${{ secrets.UISPSW }}
+          OTP: ${{ secrets.UIS_TOTP_SECRET }}
+          IDS: ${{ secrets.COURSE_IDS }}
+          MODEL_KEY: ${{ secrets.DASHSCOPE_API_KEY || secrets.DEEPSEEK_API_KEY || secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "$SID" || -z "$PSW" || -z "$OTP" || -z "$MODEL_KEY" || ! "$IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            echo "::error::Check STUID, UISPSW, UIS_TOTP_SECRET, comma-separated course IDs and model API key."
+            exit 1
+          fi
+          if [[ ${#KEY} -lt 24 || "$KEY" == "$PSW" ]]; then
+            echo "::error::Set DB_KEY to an independent random secret of at least 24 characters."
+            exit 1
+          fi
       - uses: actions/checkout@v4
 
       - name: Set up Python
@@ -110,10 +131,8 @@ jobs:
       - name: Decode database
         if: hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          STUID: icourse
+          UISPSW: ${{ secrets.DB_KEY }}
         run: |
           if [ -f data/sharded/icourse-index.enc ]; then
             # Sharded format — always v2.
@@ -181,29 +200,24 @@ jobs:
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          # All secrets, JSON-encoded. provider_env.py exports only the
-          # vars named by config.MODEL_PROVIDERS (api_key_env /
-          # base_url_env), so user-defined providers with custom env-var
-          # names work without editing this workflow.
-          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          eval "$(python scripts/provider_env.py)"
-          unset SECRETS_CONTEXT
-          python -u main.py
+          # Keep course names and authentication errors out of public logs.
+          python -u main.py >/dev/null 2>&1 || { echo "::error::Course processing failed. Check login and provider settings."; exit 1; }
 
       - name: Deploy database to data branch
-        if: always()
+        if: success()
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
+          STUID: icourse
+          UISPSW: ${{ secrets.DB_KEY }}
           COURSE_IDS: ${{ secrets.COURSE_IDS }}
           # Persisted by the sharder into meta('subscribed_course_ids')
           # so single_run.yml / delete_course.yml (which run with a
           # different or no COURSE_IDS) still know the user's real
           # subscription and don't reclassify everything as cold.
           SUBSCRIBED_COURSE_IDS: ${{ secrets.COURSE_IDS }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ ! -f data/icourse.db ]; then
@@ -214,7 +228,7 @@ jobs:
           # Persist even an empty list; the snapshot time lets the editor
           # distinguish current data from an older encrypted database.
           export SUBSCRIPTION_SNAPSHOT_AT=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
-          python scripts/sync_subscription_meta.py data/icourse.db
+          python scripts/sync_subscription_meta.py data/icourse.db >/dev/null
           AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
           if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
             echo "Database unchanged, skipping commit."
@@ -241,7 +255,7 @@ jobs:
             DEPLOY_DB=data/remote.db
           fi
 
-          python scripts/sync_subscription_meta.py "$DEPLOY_DB"
+          python scripts/sync_subscription_meta.py "$DEPLOY_DB" >/dev/null
 
           # Re-shard the merged DB and stage to a clean tree for force-push.
           rm -rf data/sharded_out
