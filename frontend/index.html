@@ -210,7 +210,7 @@
   <!-- ─── SETUP WIZARD ─── -->
   <div x-show="view === 'setup'" class="max-w-md mx-auto p-6 mt-8">
     <h2 class="text-xl font-bold text-gray-800 mb-1">iCourse Subscriber</h2>
-    <p class="text-sm text-gray-500 mb-6">Enter your credentials to connect to your encrypted database.</p>
+    <p class="text-sm text-gray-500 mb-6">首次使用请先在 <a href="https://github.com/suki-xyc/Fudan_iCourse_Subscriber/settings/secrets/actions" class="text-blue-600 underline" target="_blank" rel="noopener">GitHub Secrets</a> 配置订阅，等 <a href="https://github.com/suki-xyc/Fudan_iCourse_Subscriber/actions/workflows/check.yml" class="text-blue-600 underline" target="_blank" rel="noopener">iCourse Check</a> 生成笔记后再解锁。</p>
 
     <div class="space-y-4">
       <!-- Repo info -->
@@ -227,30 +227,18 @@
         </div>
       </div>
 
-      <!-- GitHub PAT -->
-      <div>
-        <label class="block text-xs text-gray-500 mb-1">
-          GitHub Fine-grained PAT
-          <a href="https://github.com/settings/personal-access-tokens/new" target="_blank"
-             class="text-blue-500 underline ml-1">Create</a>
-        </label>
-        <input x-model="setup.token" type="password" placeholder="github_pat_..."
-               class="w-full border rounded-lg px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-300 focus:outline-none">
-        <p class="text-xs text-gray-400 mt-1">Scope: this repo only, Contents: Read and Write</p>
-      </div>
+      <details class="text-sm">
+        <summary class="cursor-pointer text-gray-600">GitHub 令牌（可选）</summary>
+        <p class="text-xs text-gray-500 my-2">浏览公开仓库的加密笔记通常无需填写。管理订阅或触发任务时，仅授予此仓库所需权限。</p>
+        <input x-model="setup.token" autocomplete="off" type="password" placeholder="github_pat_..." class="w-full border rounded-lg px-3 py-2 text-sm">
+      </details>
 
-      <!-- 4 Secrets -->
       <div>
-        <label class="block text-xs text-gray-500 mb-1">STUID (Student ID)</label>
-        <input x-model="setup.stuid" type="text" placeholder="22307110xxx"
+        <label class="block text-sm font-semibold text-gray-700 mb-1">笔记密钥 DB_KEY</label>
+        <input x-model="setup.uispsw" type="password" autocomplete="off" placeholder="请输入设置在 GitHub Secrets 的独立密钥"
                class="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-300 focus:outline-none">
+        <p class="text-xs text-gray-500 mt-2">请勿输入复旦 UIS 密码。刷新页面后需要重新解锁。</p>
       </div>
-      <div>
-        <label class="block text-xs text-gray-500 mb-1">UISPSW (UIS Password)</label>
-        <input x-model="setup.uispsw" type="password"
-               class="w-full border rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-300 focus:outline-none">
-      </div>
-
       <!-- Advanced -->
       <details class="text-sm">
         <summary class="text-gray-400 cursor-pointer">Advanced</summary>
@@ -270,7 +258,7 @@
       <button @click="testAndSave()" :disabled="setupTesting"
               class="w-full bg-blue-500 text-white py-2.5 rounded-lg font-medium hover:bg-blue-600 disabled:opacity-50 flex items-center justify-center gap-2">
         <div x-show="setupTesting" class="spinner !w-4 !h-4 !border-2 !border-white/30 !border-t-white"></div>
-        <span x-text="setupTesting ? 'Testing connection…' : 'Connect'"></span>
+        <span x-text="setupTesting ? '正在连接…' : '解锁笔记'"></span>
       </button>
       <button type="button" @click="openAgent()" class="w-full text-sm text-blue-700 hover:underline">先打开课程问答</button>
     </div>
@@ -762,8 +750,7 @@
     <div class="space-y-3">
       <template x-for="field in [
         {key: 'token', label: 'GitHub PAT'},
-        {key: 'stuid', label: 'STUID'},
-        {key: 'uispsw', label: 'UISPSW'},
+        {key: 'uispsw', label: '笔记密钥 DB_KEY'},
       ]" :key="field.key">
         <div>
           <label class="block text-xs text-gray-500 mb-1" x-text="field.label"></label>
@@ -823,9 +810,7 @@
         <label>API key
           <input type="password" x-model="agent.form.apiKey" autocomplete="off">
         </label>
-        <label class="agent-remember">
-          <input type="checkbox" x-model="agent.form.rememberKey"> 在此浏览器记住 API key
-        </label>
+        <small>问答 API 密钥仅在本页使用，刷新后需重新填写。</small>
         <details>
           <summary class="text-sm text-gray-600">上下文设置</summary>
           <label>字符预算
