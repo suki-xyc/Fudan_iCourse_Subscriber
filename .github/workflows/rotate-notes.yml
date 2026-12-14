@@ -1,0 +1,149 @@
+name: Rotate notebook key
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Validate current data, create a verified copy, or activate that copy
+        type: choice
+        options:
+          - preflight
+          - prepare
+          - activate
+        required: true
+        default: preflight
+
+permissions:
+  contents: write
+
+concurrency:
+  group: db-reset
+  cancel-in-progress: false
+
+jobs:
+  rotate:
+    if: github.repository == 'suki-xyc/Fudan_iCourse_Subscriber' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      MODE: ${{ inputs.phase }}
+      BASE: 2985b2c9d7a7ad7bfc243dcf80a2d1093d3864dc
+    steps:
+      - name: Fetch encrypted data only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.phase == 'activate' && 'notes-key-next' || 'data' }}
+          fetch-depth: 2
+      - name: Refuse a stale or unexpected snapshot
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --exit-code origin refs/heads/data | cut -f1)" = "$BASE"
+          if [[ "$MODE" == activate ]]; then
+            test "$(git log -1 --format=%P)" = "$BASE"
+            test "$(git diff --name-only "$BASE" HEAD -- . ':!data/' | wc -l)" -eq 0
+          else
+            test "$(git rev-parse HEAD)" = "$BASE"
+          fi
+          test -z "$(git status --porcelain)"
+      - name: Validate in memory and compare every re-encrypted shard byte for byte
+        env:
+          CURRENT: ${{ secrets.DB_KEY }}
+          FUTURE: ${{ inputs.phase != 'preflight' && secrets.DB_KEY_NEXT || '' }}
+        run: |
+          python3 -I - <<'PY'
+          import gzip, hashlib, json, os, pathlib, re, sqlite3, subprocess
+          from contextlib import closing
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+          def derive(secret):
+              return hashlib.sha256(("ICSv2:icourse:" + secret).encode()).hexdigest()
+
+          def crypt(blob, key, encrypt=False):
+              if not encrypt:
+                  require(blob.startswith(b"Salted__") and len(blob) >= 32)
+              # No password in arguments, logs, temporary files or artifacts.
+              cmd = ["openssl", "enc", "-aes-256-cbc", "-e" if encrypt else "-d",
+                     "-salt", "-md", "sha256", "-pbkdf2", "-iter", "100000",
+                     "-pass", "env:NOTE_PASSWORD"]
+              return subprocess.run(cmd, input=blob, capture_output=True, check=True,
+                                    env={"PATH": os.environ["PATH"], "NOTE_PASSWORD": key}).stdout
+
+          def checked_cipher(plain, key):
+              cipher = crypt(plain, key, True)
+              require(crypt(cipher, key) == plain)
+              return cipher
+
+          def digest(blob):
+              return hashlib.sha256(blob).hexdigest()
+
+          def inspect_database(key, replacement=None):
+              root = pathlib.Path("data")
+              index = root / "icourse-index.enc"
+              folder = root / "shards"
+              require(not root.is_symlink() and not folder.is_symlink() and not index.is_symlink())
+              require({p.name for p in root.iterdir()} == {"icourse-index.enc", "shards"})
+              manifest = json.loads(crypt(index.read_bytes(), key))
+              require(manifest["version"] == 4)
+              entries = manifest["shards"]
+              names = {entry["name"] for entry in entries}
+              require(len(names) == len(entries) and len(entries) >= 2 and "meta-0000.db.gz.enc" in names)
+              require(names == {p.name for p in folder.iterdir()})
+              for entry in entries:
+                  name = entry["name"]
+                  require(re.fullmatch(r"(?:meta|shard-hot|shard-cold)-[0-9]+\.db\.gz\.enc", name))
+                  path = folder / name
+                  require(path.is_file() and not path.is_symlink())
+                  encrypted = path.read_bytes()
+                  require(digest(encrypted) == entry["sha256"] and len(encrypted) == entry["size"])
+                  zipped = crypt(encrypted, key)
+                  with closing(sqlite3.connect(":memory:")) as db:
+                      db.deserialize(gzip.decompress(zipped))
+                      db.execute("PRAGMA trusted_schema=OFF")
+                      db.execute("PRAGMA query_only=ON")
+                      require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)])
+                  if replacement:
+                      updated = checked_cipher(zipped, replacement)
+                      path.write_bytes(updated)
+                      entry.update(size=len(updated), sha256=digest(updated))
+              if replacement:
+                  encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+                  index.write_bytes(checked_cipher(encoded, replacement))
+
+          mode = os.environ["MODE"]
+          current = os.environ.pop("CURRENT")
+          future = os.environ.pop("FUTURE", "")
+          try:
+              require(len(current) >= 24)
+              if mode == "preflight":
+                  inspect_database(derive(current))
+              elif mode == "prepare":
+                  require(re.fullmatch("[a-zA-Z0-9]{32,64}", future) and current != future)
+                  inspect_database(derive(current), derive(future))
+                  inspect_database(derive(future))
+              elif mode == "activate":
+                  require(current == future and len(future) >= 32)
+                  inspect_database(derive(current))
+              else:
+                  raise ValueError()
+          except Exception:
+              raise SystemExit("::error::Key or database validation failed. No remote changes made.") from None
+          print("Verified encrypted index, checksums and SQLite integrity.")
+          PY
+      - name: Publish only the verified encrypted copy
+        if: inputs.phase == 'prepare'
+        run: |
+          set -euo pipefail
+          git add -u -- data/icourse-index.enc data/shards/
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Re-encrypt verified notebook snapshot"
+          test "$(git ls-remote --exit-code origin refs/heads/data | cut -f1)" = "$BASE"
+          git push origin HEAD:refs/heads/notes-key-next
+      - name: Fast-forward data only after both secrets match the verified copy
+        if: inputs.phase == 'activate'
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --exit-code origin refs/heads/data | cut -f1)" = "$BASE"
+          test "$(git ls-remote --exit-code origin refs/heads/notes-key-next | cut -f1)" = "$(git rev-parse HEAD)"
+          git push origin HEAD:refs/heads/data
+
