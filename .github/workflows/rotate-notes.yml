@@ -114,16 +114,25 @@ jobs:
           mode = os.environ["MODE"]
           current = os.environ.pop("CURRENT")
           future = os.environ.pop("FUTURE", "")
+          if mode == "prepare":
+              if not future:
+                  raise SystemExit("::error::DB_KEY_NEXT is unavailable.")
+              if len(future) < 24:
+                  raise SystemExit("::error::DB_KEY_NEXT must contain at least 24 characters.")
+              if "\n" in future or "\r" in future:
+                  raise SystemExit("::error::Use a single line for DB_KEY_NEXT.")
+              if current == future:
+                  raise SystemExit("::error::Choose a new independent DB_KEY_NEXT.")
+          if mode == "activate" and current != future:
+              raise SystemExit("::error::DB_KEY and DB_KEY_NEXT must match before activation.")
           try:
               require(len(current) >= 24)
               if mode == "preflight":
                   inspect_database(derive(current))
               elif mode == "prepare":
-                  require(re.fullmatch("[a-zA-Z0-9]{32,64}", future) and current != future)
                   inspect_database(derive(current), derive(future))
                   inspect_database(derive(future))
               elif mode == "activate":
-                  require(current == future and len(future) >= 32)
                   inspect_database(derive(current))
               else:
                   raise ValueError()
