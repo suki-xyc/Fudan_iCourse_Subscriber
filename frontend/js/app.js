@@ -26,56 +26,11 @@ async function _gunzip(compressedBytes) {
   return result;
 }
 
-/* ── IndexedDB cache for decrypted shards (keyed by git blob sha) ────
-   Shard contents are content-addressed: a shard's git blob sha changes
-   only when its bytes change, so we can keep decrypted bytes around and
-   skip the network + decrypt + decompress chain on subsequent loads.
-*/
-var _idbName = "ics_cache_v2";
-// Cache the open Promise — every shard load fires _idbGet + _idbPut, and
-// without this each call opens its own connection.  Reopening costs ~10ms
-// on cold caches and accumulates fast over 100+ shard reads.
-var _idbPromise = null;
-
-function _idbOpen() {
-  if (_idbPromise) return _idbPromise;
-  _idbPromise = new Promise(function(resolve, reject) {
-    var req = indexedDB.open(_idbName, 1);
-    req.onupgradeneeded = function() { req.result.createObjectStore("blobs"); };
-    req.onsuccess = function() { resolve(req.result); };
-    req.onerror = function() {
-      // Don't cache failed opens — next call retries cleanly.
-      _idbPromise = null;
-      reject(req.error);
-    };
-  });
-  return _idbPromise;
-}
-
-async function _idbGet(key) {
-  var db = await _idbOpen();
-  return new Promise(function(resolve) {
-    var tx = db.transaction("blobs", "readonly");
-    var req = tx.objectStore("blobs").get(key);
-    req.onsuccess = function() { resolve(req.result || null); };
-    req.onerror = function() { resolve(null); };
-  });
-}
-
-async function _idbPut(key, value) {
-  var db = await _idbOpen();
-  return new Promise(function(resolve) {
-    var tx = db.transaction("blobs", "readwrite");
-    tx.objectStore("blobs").put(value, key);
-    tx.oncomplete = function() { resolve(); };
-    tx.onerror = function() { resolve(); };
-  });
-}
-
-/* ── Credential helpers (localStorage) ── */
+/* No persistent credentials or plaintext database cache. */
 const _LS = "ics_";
-const _loadCreds = () => { try { return JSON.parse(localStorage.getItem(_LS + "creds")); } catch { return null; } };
-const _saveCreds = (c) => localStorage.setItem(_LS + "creds", JSON.stringify(c));
+let _activeCredentials = null;
+const _loadCreds = () => _activeCredentials;
+const _saveCreds = (c) => { _activeCredentials = c; };
 const _loadSettings = () => { try { return JSON.parse(localStorage.getItem(_LS + "settings")) || {}; } catch { return {}; } };
 const _saveSettings = (s) => localStorage.setItem(_LS + "settings", JSON.stringify(s));
 /* Starred-course IDs are per-browser (localStorage). The school side
@@ -137,12 +92,6 @@ const _DETAIL_VIEW_LABEL = {
 
 /* ── Sharded loading helpers ── */
 async function _loadShard(owner, repo, entry, password, token) {
-  // Returns { bytes, downloaded: bool } — downloaded=true means we hit
-  // the network; false means IndexedDB cache hit (instant).
-  var cacheKey = "shard:" + entry.sha;
-  var cached = await _idbGet(cacheKey);
-  if (cached) return { bytes: cached, downloaded: false };
-
   var encBytes = await ICS.github.fetchBlobBytes(owner, repo, entry.sha, token);
   var gzipped = await ICS.crypto.decrypt(
     encBytes, password, ICS.crypto.NEW_ITERATIONS,
@@ -153,7 +102,6 @@ async function _loadShard(owner, repo, entry, password, token) {
     );
   }
   var dbBytes = await _gunzip(gzipped);
-  await _idbPut(cacheKey, dbBytes);
   return { bytes: dbBytes, downloaded: true };
 }
 
@@ -169,34 +117,7 @@ async function _fetchAndDecryptIndex(owner, repo, indexSha, password, token) {
 }
 
 async function _loadFromShardManifest(manifest, owner, repo, password, token, progress) {
-  // 0) Check if the full merged DB is already cached for this commit SHA.
-  //    If the data branch hasn't moved, we can skip ALL shard loading.
-  var mergedKey = "merged:" + manifest.commitSha;
-  var cachedMerged = await _idbGet(mergedKey);
-  if (cachedMerged) {
-    await ICS.db.initDB(cachedMerged);
-    return;
-  }
-
-  // 1) Load index: check if index SHA matches cached → reuse decrypted JSON;
-  //    otherwise fetch + decrypt + cache for next time.
-  var cachedIndexSha = null;
-  try { cachedIndexSha = localStorage.getItem(_LS + "indexSha"); } catch (e) {}
-
-  var index = null;
-  if (manifest.index.sha === cachedIndexSha) {
-    index = await _idbGet("index:v2:" + manifest.index.sha);
-  }
-
-  if (!index) {
-    index = await _fetchAndDecryptIndex(
-      owner, repo, manifest.index.sha, password, token,
-    );
-    await _idbPut("index:v2:" + manifest.index.sha, index);
-    try { localStorage.setItem(_LS + "indexSha", manifest.index.sha); } catch (e) {}
-  }
-
-  // 2) Pull every shard — skip cache hits, download only changed ones.
+  const index = await _fetchAndDecryptIndex(owner, repo, manifest.index.sha, password, token);
   await ICS.db.initEmpty();
   var total = (index.shards || []).length;
   var downloaded = 0;
@@ -216,12 +137,7 @@ async function _loadFromShardManifest(manifest, owner, repo, password, token, pr
   }
   if (progress && downloaded === 0) progress(0, total, "");
 
-  // 3) Cache the merged DB in IndexedDB so next load with the same commit
-  //    SHA skips EVERYTHING — no index fetch, no shard iteration, no merge.
-  try {
-    var merged = ICS.db.exportDB();
-    await _idbPut(mergedKey, merged);
-  } catch (e) { /* non-critical — silently skip */ }
+
 }
 
 async function _loadFromLegacyBlob(manifest, owner, repo, secrets, token) {
@@ -258,7 +174,7 @@ document.addEventListener("alpine:init", () => {
     searchPage: 1, searchHasMore: false,
     searchDomains: { summary: true, transcript: true, ocr: true },
     commitSha: null,
-    setup: { token: "", stuid: "", uispsw: "" },
+    setup: { token: "", stuid: "icourse", uispsw: "" },
     setupError: "", setupTesting: false,
     settingsForm: {}, showSecrets: {},
     exportDialogOpen: false, exportSelection: {}, exportingPdf: false,
@@ -705,6 +621,10 @@ document.addEventListener("alpine:init", () => {
     },
 
     async testAndSave() {
+      if (this.setup.uispsw.length < 24) {
+        this.setupError = "请输入至少 24 位的独立笔记密钥 DB_KEY。请勿使用学校密码。";
+        return;
+      }
       this.setupTesting = true; this.setupError = "";
       try {
         var manifest = await ICS.github.fetchShardManifest(
@@ -764,15 +684,11 @@ document.addEventListener("alpine:init", () => {
         var key = localStorage.key(i);
         if (key && key.startsWith(_LS + "lastSubscribed:")) localStorage.removeItem(key);
       }
-      // Close the cached connection before deleting — Chrome/Firefox block
-      // deleteDatabase indefinitely while any handle is still open.
-      if (_idbPromise) {
-        _idbPromise.then(function(db) { try { db.close(); } catch (e) {} });
-        _idbPromise = null;
-      }
-      indexedDB.deleteDatabase(_idbName);
+      _activeCredentials = null;
+      this.settingsForm = {};
+      location.reload();
       this.view = "setup";
-      this.setup = { token: "", stuid: "", uispsw: "" };
+      this.setup = { token: "", stuid: "icourse", uispsw: "" };
     },
 
     // ── Subscriptions editor (three-column) ──────────────────────────
