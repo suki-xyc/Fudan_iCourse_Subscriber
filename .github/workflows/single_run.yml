@@ -16,12 +16,33 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: db-reset
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
+      - name: Check configuration without printing values
+        env:
+          KEY: ${{ secrets.DB_KEY }}
+          SID: ${{ secrets.STUID }}
+          PSW: ${{ secrets.UISPSW }}
+          OTP: ${{ secrets.UIS_TOTP_SECRET }}
+          IDS: ${{ inputs.course_ids }}
+          MODEL_KEY: ${{ secrets.DASHSCOPE_API_KEY || secrets.DEEPSEEK_API_KEY || secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "$SID" || -z "$PSW" || -z "$OTP" || -z "$MODEL_KEY" || ! "$IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+            echo "::error::Check STUID, UISPSW, UIS_TOTP_SECRET, comma-separated course IDs and model API key."
+            exit 1
+          fi
+          if [[ ${#KEY} -lt 24 || "$KEY" == "$PSW" ]]; then
+            echo "::error::Set DB_KEY to an independent random secret of at least 24 characters."
+            exit 1
+          fi
       - uses: actions/checkout@v4
 
       - name: Set up Python
@@ -107,10 +128,8 @@ jobs:
       - name: Decode database
         if: hashFiles('data/sharded/icourse-index.enc', 'data/icourse.db.gz.enc', 'data/icourse.db.enc') != ''
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          STUID: icourse
+          UISPSW: ${{ secrets.DB_KEY }}
         run: |
           if [ -f data/sharded/icourse-index.enc ]; then
             python scripts/db_shard.py reassemble data/sharded data/icourse.db
@@ -176,23 +195,18 @@ jobs:
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          # All secrets, JSON-encoded. provider_env.py exports only the
-          # vars named by config.MODEL_PROVIDERS (api_key_env /
-          # base_url_env), so user-defined providers with custom env-var
-          # names work without editing this workflow.
-          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          eval "$(python scripts/provider_env.py)"
-          unset SECRETS_CONTEXT
-          python -u main.py
+          # Keep course names and authentication errors out of public logs.
+          python -u main.py >/dev/null 2>&1 || { echo "::error::Course processing failed. Check login and provider settings."; exit 1; }
 
       - name: Deploy database to data branch
-        if: always()
+        if: success()
         env:
-          STUID: ${{ secrets.STUID }}
-          UISPSW: ${{ secrets.UISPSW }}
-          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          STUID: icourse
+          UISPSW: ${{ secrets.DB_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ ! -f data/icourse.db ]; then
